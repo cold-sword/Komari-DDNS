@@ -2,7 +2,7 @@
 
 > ⚠️ **免责声明**：本项目由 AI 辅助完成，按「现状」提供，**风险自负**。作者不对因使用本插件造成的任何问题（包括但不限于 DNS 配置错误、解析异常、服务中断、数据泄露等）承担任何责任。请在充分理解代码的前提下于测试环境中自行验证后再用于生产环境。
 
-根据 Komari **节点上报的公网 IP**，自动更新 Cloudflare、腾讯云中国站 DNSPod 和华为云中国站 DNS 解析记录，实现动态域名解析（DDNS）。
+根据 Komari **节点上报的公网 IP**，自动更新 Cloudflare、腾讯云中国站 DNSPod、华为云中国站 DNS 和阿里云中国站云解析 DNS 记录，实现动态域名解析（DDNS）。
 
 ## 工作原理
 
@@ -20,6 +20,8 @@
 | `tencent_secret_key` | DNSPod 记录共用的腾讯云中国站 API 密钥 SecretKey |
 | `huawei_access_key` | 华为云中国站 DNS 记录共用的永久访问密钥 AK |
 | `huawei_secret_key` | 华为云中国站 DNS 记录共用的永久访问密钥 SK |
+| `aliyun_access_key_id` | 阿里云 DNS 记录共用的 AccessKey ID（建议使用 RAM 用户） |
+| `aliyun_access_key_secret` | 阿里云 DNS 记录共用的 AccessKey Secret |
 | `interval` | 检查间隔（分钟，默认 5） |
 | `notify` | 更新/创建时是否发送 Komari 通知 |
 
@@ -29,19 +31,20 @@
 
 | 字段 | 必填 | 说明 |
 | --- | --- | --- |
-| `provider` | 否 | `dnspod` 使用腾讯云中国站，`huaweicloud` 使用华为云中国站，省略时使用 Cloudflare |
-| `domain` | DNSPod、华为云必填 | 提供商控制台中的公网解析域名，如 `example.com` |
-| `record_line` | 否 | DNSPod 支持线路名称或 ID，默认 `默认`。华为云使用线路 ID（如 `Dianxin_Tianjin`），默认 `default_view` |
+| `provider` | 否 | `dnspod` 使用腾讯云中国站，`huaweicloud` 使用华为云中国站，`alidns` 使用阿里云中国站，省略时使用 Cloudflare |
+| `domain` | DNSPod、华为云、阿里云必填 | 提供商控制台中的公网解析域名，如 `example.com` |
+| `record_line` | 否 | DNSPod 支持线路名称或 ID，默认 `默认`。华为云使用线路 ID（如 `Dianxin_Tianjin`），默认 `default_view`。阿里云使用线路代码（如 `telecom`、`cn_telecom_beijing`），默认 `default` |
 | `record_line_name` | 否 | 线路的显示名称，由管理页保存 |
-| `weight` | 否 | DNSPod 支持整数 `0`–`100`，`0` 关闭。华为云支持整数 `0`–`1000`，`0` 表示备用。省略时保留已有记录的权重 |
+| `weight` | 否 | DNSPod 支持整数 `0`–`100`，`0` 关闭。华为云支持整数 `0`–`1000`，`0` 表示备用。省略时保留已有记录的权重。阿里云不支持，忽略此字段 |
 | `record_id` | 否 | 指定已有 DNSPod 记录。同名、同类型、同线路有多条记录时，填写对应的记录 ID |
 | `recordset_id` | 否 | 指定已有华为云记录集。同名、同类型、同线路有多个记录集时，填写对应的记录集 ID |
+| `alidns_record_id` | 否 | 指定已有阿里云解析记录（数字字符串）。同名、同类型、同线路有多条记录时填写，也可用来把该记录移到所选线路 |
 | `zone_id` | 否 | 域名所在的 Zone ID；**留空时由插件通过 Cloudflare API 按记录名自动匹配**（推荐留空） |
 | `record_name` | 是 | 记录名称（FQDN，如 `home.example.com`） |
 | `record_type` | 否 | `A` 或 `AAAA`，默认 `A` |
 | `source_node` | 否 | 节点 UUID；记录所用的来源节点（单节点） |
 | `ttl` | 否 | Cloudflare TTL 秒数，`1` 表示自动 |
-| `ttl_seconds` | DNSPod、华为云新记录 | 固定 TTL（秒）。DNSPod 默认 600，范围 1–604800，最低值受套餐限制。华为云默认 300，范围 1–2147483647 |
+| `ttl_seconds` | DNSPod、华为云、阿里云新记录 | 固定 TTL（秒）。DNSPod 默认 600，范围 1–604800，最低值受套餐限制。华为云默认 300，范围 1–2147483647。阿里云默认 600，范围 1–86400，最低值受版本限制 |
 | `proxied` | 否 | 是否启用 Cloudflare 代理（橙色云），默认 `false` |
 | `comment` | 否 | 备注，仅在管理页展示，不参与同步 |
 | `api_token` | 否 | 可选；填写则覆盖该记录全局 `api_token`（仅建议通过直接编辑 `records.json` 设置，管理页表单不暴露此字段，前端读取时一律脱敏） |
@@ -64,6 +67,14 @@
 
 华为云 DDNS 管理单 IP 的非别名记录集。填写记录集 ID 时，主机名、类型和线路必须与该记录集匹配。需要换线路时，可为目标线路配置一条 DDNS 记录，并在华为云控制台管理原线路记录。
 
+## 阿里云 DNS 配置
+
+1. 在插件配置填写阿里云 **AccessKey ID** 和 **AccessKey Secret**，建议使用只授权云解析的 RAM 用户。需要 `alidns:DescribeSupportLines`、`alidns:DescribeDomainRecords`、`alidns:DescribeDomainRecordInfo`、`alidns:AddDomainRecord`、`alidns:UpdateDomainRecord` 权限，或直接授予系统策略 `AliyunDNSFullAccess`。插件通过 `alidns.aliyuncs.com` 调用 2015-01-09 版 API，使用 V3（ACS3-HMAC-SHA256）签名。 [云解析 API 概览](https://help.aliyun.com/zh/dns/api-alidns-2015-01-09-overview)
+2. 在「DDNS 状态」添加记录，选择「阿里云 DNS（中国站）」，填写解析域名（阿里云控制台中的域名，如 `example.com`）和完整记录名称。根域名记录的两个字段均填 `example.com`，插件会使用主机记录 `@`。
+3. 填写解析域名后，页面按阿里云返回的线路逐级显示，例如「联通 → 联通_北京」，也可以停在上一级。选好线路后填写 TTL（默认 600 秒，免费版最低 600 秒），保存并点击「立即同步全部」。
+
+阿里云 DDNS 按「主机记录 + 类型 + 线路」查找唯一记录，找不到时自动创建。IP、TTL 或线路与配置不符时会更新记录；已锁定的记录会报错。阿里云的权重只对开启负载均衡的子域名生效，插件不管理权重，请在控制台设置。管理页的删除操作只停止同步，不会删除云端记录。
+
 ## 开发
 
 ```sh
@@ -85,7 +96,7 @@ npm run pack
 
 ## 权限说明
 
-- `node`：使用 `fs` 持久化状态到长期存储目录，使用 `crypto` 为 DNSPod 和华为云 API 请求签名；
+- `node`：使用 `fs` 持久化状态到长期存储目录，使用 `crypto` 为 DNSPod、华为云和阿里云 API 请求签名；
 - `allowSystemRPC`：调用 `common:getNodes` / `common:getNodesLatestStatus` / `admin:sendNotification`；
 - `allowRoutes`：注册状态与手动同步路由（仅管理员可访问）。
 - `maxHTTPBodyBytes` 为 4 MiB，用于容纳 DNSPod 返回的完整线路列表。

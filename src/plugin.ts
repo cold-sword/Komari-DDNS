@@ -5,6 +5,9 @@ import {
   HUAWEI_DEFAULT_LINE, HUAWEI_DEFAULT_TTL, HUAWEI_MAX_TTL, HUAWEI_MAX_WEIGHT,
   listHuaweiLines, syncHuaweiRecord,
 } from "./huaweicloud";
+import {
+  ALIDNS_DEFAULT_LINE, ALIDNS_DEFAULT_TTL, ALIDNS_MAX_TTL, listAliDNSLines, syncAliDNSRecord,
+} from "./alidns";
 
 // Host modules (available when permissions.node is enabled). Kept as dynamic
 // require so the bundler leaves them external and the runtime resolves them.
@@ -17,18 +20,21 @@ interface PluginConfig {
   tencent_secret_key?: string;
   huawei_access_key?: string;
   huawei_secret_key?: string;
+  aliyun_access_key_id?: string;
+  aliyun_access_key_secret?: string;
   interval: number;
   notify: boolean;
   records?: string; // legacy JSON textbox, only used for one-time seeding
 }
 
 interface RecordConfig {
-  provider?: "dnspod" | "huaweicloud";
+  provider?: "dnspod" | "huaweicloud" | "alidns";
   domain?: string;
   record_line?: string;
   record_line_name?: string;
   record_id?: number;
   recordset_id?: string;
+  alidns_record_id?: string;
   weight?: number;
   zone_id?: string;
   record_name: string;
@@ -46,6 +52,7 @@ interface SyncContext {
   statuses: Record<string, any>;
   claimedDNSPodRecords: Set<string>;
   claimedHuaweiRecords: Set<string>;
+  claimedAliRecords: Set<string>;
 }
 
 const CF_API = "https://api.cloudflare.com/client/v4";
@@ -148,6 +155,10 @@ function recordKey(rec: RecordConfig): string {
     const target = rec.recordset_id ? `id:${rec.recordset_id}` : `line:${rec.record_line || HUAWEI_DEFAULT_LINE}`;
     return `huaweicloud:${rec.domain}#${rec.record_name}#${rec.record_type}#${target}`;
   }
+  if (rec.provider === "alidns") {
+    const target = rec.alidns_record_id ? `id:${rec.alidns_record_id}` : `line:${rec.record_line || ALIDNS_DEFAULT_LINE}`;
+    return `alidns:${rec.domain}#${rec.record_name}#${rec.record_type}#${target}`;
+  }
   if (rec.provider !== "dnspod") return `${rec.record_name}#${rec.record_type}`;
   const target = rec.record_id ? `id:${rec.record_id}` : `line:${rec.record_line || "默认"}`;
   return `dnspod:${rec.domain}#${rec.record_name}#${rec.record_type}#${target}`;
@@ -173,6 +184,40 @@ function huaweiCredentials(config: PluginConfig) {
   const secretKey = String(config.huawei_secret_key ?? "").trim();
   if (!accessKey || !secretKey) throw new Error("请在插件配置中填写华为云 AK 和 SK");
   return { accessKey, secretKey };
+}
+
+function aliDNSCredentials(config: PluginConfig) {
+  const accessKeyId = String(config.aliyun_access_key_id ?? "").trim();
+  const accessKeySecret = String(config.aliyun_access_key_secret ?? "").trim();
+  if (!accessKeyId || !accessKeySecret) throw new Error("请在插件配置中填写阿里云 AccessKey ID 和 AccessKey Secret");
+  return { accessKeyId, accessKeySecret };
+}
+
+function normalizeAliDNSRecord(rec: RecordConfig): RecordConfig {
+  const domain = normalizeDNSName(rec.domain);
+  const name = normalizeDNSName(rec.record_name);
+  if (!isDNSDomain(domain) || (name !== domain && !name.endsWith("." + domain))) {
+    throw new Error("解析域名必须是记录名称本身或其上级域名");
+  }
+  const ttl = rec.ttl_seconds === undefined ? ALIDNS_DEFAULT_TTL : rec.ttl_seconds;
+  if (!Number.isInteger(ttl) || ttl < 1 || ttl > ALIDNS_MAX_TTL) {
+    throw new Error(`阿里云 TTL 必须为 1 到 ${ALIDNS_MAX_TTL} 秒的整数`);
+  }
+  const recordId = rec.alidns_record_id === undefined || rec.alidns_record_id === null
+    ? undefined : String(rec.alidns_record_id).trim() || undefined;
+  if (recordId !== undefined && !/^\d{1,32}$/.test(recordId)) {
+    throw new Error("阿里云记录 ID 必须是数字，或留空");
+  }
+  const line = rec.record_line === undefined || rec.record_line === "" ? ALIDNS_DEFAULT_LINE : rec.record_line;
+  if (typeof line !== "string" || !/^[A-Za-z0-9_.:-]{1,128}$/.test(line)) {
+    throw new Error("阿里云线路代码格式无效，请选择可用线路");
+  }
+  // Alibaba Cloud weights only apply to load-balanced subdomains, so the
+  // plugin leaves them to the console.
+  return {
+    ...rec, domain, record_name: name, record_line: line, alidns_record_id: recordId,
+    weight: undefined, ttl: undefined, ttl_seconds: ttl,
+  };
 }
 
 function normalizeHuaweiRecord(rec: RecordConfig) {
@@ -428,7 +473,7 @@ function logSync(
     provider: rec.provider,
     record_line: rec.record_line,
     record_line_name: rec.record_line_name,
-    record_id: rec.record_id ?? rec.recordset_id,
+    record_id: rec.record_id ?? rec.recordset_id ?? rec.alidns_record_id,
     action,
     success,
     detail,
@@ -463,6 +508,7 @@ async function syncRecord(
     const previous = loadState()[key] || {};
     let createdId: number | undefined;
     let huaweiCreatedId: string | undefined;
+    let aliCreatedId: string | undefined;
     let action: "create" | "update" | "skip";
     let skipDetail: string;
     if (rec.provider === "dnspod") {
@@ -496,6 +542,18 @@ async function syncRecord(
       action = synced.action;
       huaweiCreatedId = synced.createdId;
       skipDetail = "华为云解析记录已符合配置";
+    } else if (rec.provider === "alidns") {
+      const dns = normalizeAliDNSRecord(rec);
+      const domain = dns.domain!;
+      const synced = await syncAliDNSRecord(aliDNSCredentials(config), {
+        domain,
+        rr: dns.record_name === domain ? "@" : dns.record_name.slice(0, -(domain.length + 1)),
+        type: dns.record_type, line: dns.record_line!, recordId: dns.alidns_record_id, ttl: dns.ttl_seconds!,
+      }, target.ip, ctx.claimedAliRecords,
+      Date.now() - previous.alidns_created_at < 30_000 ? previous.alidns_created_id : undefined);
+      action = synced.action;
+      if (action === "create") aliCreatedId = synced.id;
+      skipDetail = "阿里云解析记录已符合配置";
     } else {
       const token = rec.api_token || config.api_token;
       if (!token) throw new Error("请配置 Cloudflare API Token");
@@ -527,6 +585,8 @@ async function syncRecord(
       dnspod_created_at: createdId === undefined ? previous.dnspod_created_at : Date.now(),
       huawei_created_id: huaweiCreatedId ?? previous.huawei_created_id,
       huawei_created_at: huaweiCreatedId === undefined ? previous.huawei_created_at : Date.now(),
+      alidns_created_id: aliCreatedId ?? previous.alidns_created_id,
+      alidns_created_at: aliCreatedId === undefined ? previous.alidns_created_at : Date.now(),
     };
     saveState(state);
     if (action !== "skip" && config.notify) {
@@ -630,7 +690,7 @@ async function syncAllRecords(): Promise<Record<string, any>> {
     );
   }
 
-  const ctx: SyncContext = { nodes, statuses, claimedDNSPodRecords: new Set(), claimedHuaweiRecords: new Set() };
+  const ctx: SyncContext = { nodes, statuses, claimedDNSPodRecords: new Set(), claimedHuaweiRecords: new Set(), claimedAliRecords: new Set() };
   const results: Record<string, any>[] = [];
   for (const r of list) {
     try {
@@ -799,6 +859,24 @@ definePlugin({
       }
     });
 
+    server.route("GET", "/cf-ddns/alidns-lines", async (req: any, res: any) => {
+      if (!isAdmin(req)) {
+        jsonResponse(res, { error: "请以管理员身份登录" }, 401);
+        return;
+      }
+      const domain = normalizeDNSName(parseQuery(req).domain);
+      if (!isDNSDomain(domain)) {
+        jsonResponse(res, { error: "请输入完整的阿里云解析域名" }, 400);
+        return;
+      }
+      try {
+        const config = (await server.getConfig()) as unknown as PluginConfig;
+        jsonResponse(res, { lines: await listAliDNSLines(aliDNSCredentials(config), domain) });
+      } catch (e) {
+        jsonResponse(res, { error: e instanceof Error ? e.message : String(e) }, 502);
+      }
+    });
+
     // Read the current record list (managed in plugin storage).
     server.route("GET", "/cf-ddns/records", async (req: any, res: any) => {
       if (!isAdmin(req)) {
@@ -844,7 +922,8 @@ definePlugin({
         const name = String(r.record_name || "").trim();
         try {
           if (!name.includes(".")) throw new Error("记录名称应为完整域名（FQDN）");
-          if (r.provider && r.provider !== "cloudflare" && r.provider !== "dnspod" && r.provider !== "huaweicloud") {
+          if (r.provider && r.provider !== "cloudflare" && r.provider !== "dnspod" && r.provider !== "huaweicloud" &&
+              r.provider !== "alidns") {
             throw new Error("未知的 DNS 提供商");
           }
           const rec: RecordConfig = {
@@ -855,7 +934,7 @@ definePlugin({
             proxied: !!r.proxied,
             comment: r.comment ? String(r.comment) : undefined,
           };
-          if (r.provider === "dnspod" || r.provider === "huaweicloud") {
+          if (r.provider === "dnspod" || r.provider === "huaweicloud" || r.provider === "alidns") {
             const managed: RecordConfig = {
               ...rec,
               provider: r.provider,
@@ -869,7 +948,9 @@ definePlugin({
             };
             const dns = r.provider === "dnspod"
               ? normalizeDNSPodRecord({ ...managed, record_id: r.record_id })
-              : normalizeHuaweiRecord({ ...managed, recordset_id: r.recordset_id });
+              : r.provider === "alidns"
+                ? normalizeAliDNSRecord({ ...managed, alidns_record_id: r.alidns_record_id })
+                : normalizeHuaweiRecord({ ...managed, recordset_id: r.recordset_id });
             const key = recordKey(dns);
             if (managedKeys.has(key)) throw new Error("解析记录配置重复");
             if (r.provider === "dnspod" && dns.ttl_seconds === undefined) {
@@ -911,7 +992,7 @@ definePlugin({
         cmp("record_type", "类型");
         if (b.provider === "dnspod") {
           if (configuredDNSPodTTL(a) !== configuredDNSPodTTL(b)) out.push("TTL");
-        } else if (b.provider === "huaweicloud") {
+        } else if (b.provider === "huaweicloud" || b.provider === "alidns") {
           cmp("ttl_seconds", "TTL");
         } else {
           cmp("ttl", "TTL");

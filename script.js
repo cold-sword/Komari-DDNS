@@ -809,6 +809,183 @@ x-tc-action:${action.toLowerCase()}
     return { action: "update" };
   }
 
+  // src/alidns.ts
+  var ALIDNS_HOST = "alidns.aliyuncs.com";
+  var ALIDNS_VERSION = "2015-01-09";
+  var ALIDNS_DEFAULT_LINE = "default";
+  var ALIDNS_DEFAULT_TTL = 600;
+  var ALIDNS_MAX_TTL = 86400;
+  var AliDNSError = class extends Error {
+    constructor(code, message) {
+      super(message);
+      this.code = code;
+      this.name = "AliDNSError";
+    }
+  };
+  function encode2(value) {
+    return encodeURIComponent(value).replace(
+      /[!'()*]/g,
+      (char) => "%" + char.charCodeAt(0).toString(16).toUpperCase()
+    );
+  }
+  function signRequest(credentials, action, params, now = /* @__PURE__ */ new Date(), nonce) {
+    const crypto = __require("crypto");
+    const sha256 = (input) => crypto.createHash("sha256").update(input).digest("hex");
+    const query = {};
+    for (const key of Object.keys(params)) {
+      if (params[key] !== void 0) query[key] = String(params[key]);
+    }
+    const queryString = Object.keys(query).sort().map((key) => encode2(key) + "=" + encode2(query[key])).join("&");
+    const headers = {
+      host: ALIDNS_HOST,
+      "x-acs-action": action,
+      "x-acs-content-sha256": sha256(""),
+      "x-acs-date": now.toISOString().replace(/\.\d{3}Z$/, "Z"),
+      "x-acs-signature-nonce": nonce ?? crypto.randomBytes(16).toString("hex"),
+      "x-acs-version": ALIDNS_VERSION
+    };
+    const names = Object.keys(headers).sort();
+    const canonicalHeaders = names.map((name) => name + ":" + headers[name] + "\n").join("");
+    const signedHeaders = names.join(";");
+    const canonicalRequest = ["POST", "/", queryString, canonicalHeaders, signedHeaders, headers["x-acs-content-sha256"]].join("\n");
+    const algorithm = "ACS3-HMAC-SHA256";
+    const signature = crypto.createHmac("sha256", credentials.accessKeySecret).update(algorithm + "\n" + sha256(canonicalRequest)).digest("hex");
+    headers.authorization = `${algorithm} Credential=${credentials.accessKeyId},SignedHeaders=${signedHeaders},Signature=${signature}`;
+    return { url: `https://${ALIDNS_HOST}/${queryString ? "?" + queryString : ""}`, headers };
+  }
+  async function request3(credentials, action, params) {
+    const { url, headers } = signRequest(credentials, action, params);
+    const response = await fetch(url, { method: "POST", headers, redirect: "error" });
+    const data = await response.json().catch(() => null);
+    if (data?.Code) {
+      throw new AliDNSError(
+        data.Code,
+        `\u963F\u91CC\u4E91 DNS ${action}: ${data.Code} ${data.Message || ""}`.trim() + (data.RequestId ? ` (RequestId: ${data.RequestId})` : "")
+      );
+    }
+    if (!response.ok || !data) {
+      throw new Error(`\u963F\u91CC\u4E91 DNS ${action}: HTTP ${response.status} \u6216\u54CD\u5E94\u683C\u5F0F\u5F02\u5E38`);
+    }
+    return data;
+  }
+  async function listAliDNSLines(credentials, domain) {
+    const data = await request3(
+      credentials,
+      "DescribeSupportLines",
+      { DomainName: domain, Lang: "zh" }
+    );
+    const items = data.RecordLines?.RecordLine;
+    if (!Array.isArray(items)) throw new Error("\u963F\u91CC\u4E91 DNS \u7EBF\u8DEF\u5217\u8868\u54CD\u5E94\u683C\u5F0F\u5F02\u5E38");
+    const byCode = /* @__PURE__ */ new Map();
+    for (const line of items) {
+      if (line && line.LineCode && !byCode.has(line.LineCode)) byCode.set(line.LineCode, line);
+    }
+    const lines = [];
+    for (const line of byCode.values()) {
+      const path2 = [];
+      const seen = /* @__PURE__ */ new Set();
+      let current = line;
+      while (current && !seen.has(current.LineCode)) {
+        seen.add(current.LineCode);
+        path2.unshift({ id: current.LineCode, name: current.LineName || current.LineDisplayName || current.LineCode });
+        current = current.FatherCode ? byCode.get(current.FatherCode) : void 0;
+      }
+      const labels = /* @__PURE__ */ new Set();
+      const displayPath = path2.map(({ id, name }) => {
+        const parts = name.split("_");
+        while (parts.length > 1 && labels.has(parts[0])) parts.shift();
+        const label = parts.join("_");
+        labels.add(label);
+        return { id, name: label };
+      });
+      lines.push({ id: line.LineCode, name: displayPath[displayPath.length - 1].name, value: line.LineCode, path: displayPath });
+    }
+    return lines;
+  }
+  async function describeRecord2(credentials, recordId) {
+    return request3(credentials, "DescribeDomainRecordInfo", { RecordId: recordId });
+  }
+  async function findRecords2(credentials, options) {
+    const records = [];
+    const pageSize = 500;
+    for (let page = 1; ; page++) {
+      const data = await request3(
+        credentials,
+        "DescribeDomainRecords",
+        {
+          DomainName: options.domain,
+          RRKeyWord: options.rr,
+          Type: options.type,
+          Line: options.line,
+          PageNumber: page,
+          PageSize: pageSize
+        }
+      );
+      const items = data.DomainRecords?.Record;
+      if (!Array.isArray(items)) throw new Error("\u963F\u91CC\u4E91 DNS \u89E3\u6790\u8BB0\u5F55\u5217\u8868\u54CD\u5E94\u683C\u5F0F\u5F02\u5E38");
+      for (const record of items) {
+        if (record.RR.toLowerCase() === options.rr && record.Type === options.type && record.Line === options.line) {
+          records.push(record);
+          if (records.length === 2) return records;
+        }
+      }
+      const total = data.TotalCount;
+      if (items.length < pageSize || typeof total === "number" && page * pageSize >= total) break;
+    }
+    return records;
+  }
+  async function syncAliDNSRecord(credentials, options, ip, claimedRecords, recentlyCreatedId) {
+    const { domain, rr, type, line, recordId, ttl } = options;
+    const sameDomain = (record2) => !record2.DomainName || record2.DomainName.toLowerCase().replace(/\.$/, "") === domain;
+    let record;
+    if (recordId !== void 0) {
+      record = await describeRecord2(credentials, recordId);
+      if (String(record.RecordId) !== recordId || !sameDomain(record) || record.RR.toLowerCase() !== rr || record.Type !== type) {
+        throw new Error("\u963F\u91CC\u4E91\u8BB0\u5F55 ID \u4E0E\u914D\u7F6E\u7684\u89E3\u6790\u57DF\u540D\u3001\u4E3B\u673A\u540D\u6216\u8BB0\u5F55\u7C7B\u578B\u4E0D\u5339\u914D");
+      }
+    } else {
+      const matches = await findRecords2(credentials, options);
+      if (matches.length > 1) {
+        throw new Error("\u963F\u91CC\u4E91 DNS \u540C\u540D\u3001\u540C\u7C7B\u578B\u3001\u540C\u7EBF\u8DEF\u6709\u591A\u6761\u8BB0\u5F55\uFF0C\u8BF7\u586B\u5199\u963F\u91CC\u4E91\u8BB0\u5F55 ID");
+      }
+      record = matches[0];
+      if (!record && recentlyCreatedId) {
+        record = await describeRecord2(credentials, recentlyCreatedId);
+        if (!sameDomain(record) || record.RR.toLowerCase() !== rr || record.Type !== type || record.Line !== line) {
+          throw new Error("\u963F\u91CC\u4E91 DNS \u521A\u521B\u5EFA\u7684\u8BB0\u5F55\u5DF2\u53D8\u66F4\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5");
+        }
+      }
+    }
+    if (!record) {
+      const created = await request3(credentials, "AddDomainRecord", {
+        DomainName: domain,
+        RR: rr,
+        Type: type,
+        Value: ip,
+        TTL: ttl,
+        Line: line
+      });
+      const id2 = String(created.RecordId);
+      claimedRecords.add(`${domain}#${id2}`);
+      return { action: "create", id: id2 };
+    }
+    const id = String(record.RecordId);
+    const claim = `${domain}#${id}`;
+    if (claimedRecords.has(claim)) throw new Error("\u591A\u6761 DDNS \u914D\u7F6E\u6307\u5411\u540C\u4E00\u4E2A\u963F\u91CC\u4E91\u89E3\u6790\u8BB0\u5F55");
+    claimedRecords.add(claim);
+    if (record.Value === ip && record.TTL === ttl && record.Line === line) return { action: "skip", id };
+    if (record.Locked) throw new Error("\u963F\u91CC\u4E91\u89E3\u6790\u8BB0\u5F55\u5DF2\u9501\u5B9A\uFF0C\u65E0\u6CD5\u66F4\u65B0");
+    await request3(credentials, "UpdateDomainRecord", {
+      RecordId: id,
+      RR: record.RR,
+      Type: type,
+      Value: ip,
+      TTL: ttl,
+      Line: line
+    });
+    return { action: "update", id };
+  }
+
   // src/plugin.ts
   var fs = __require("fs");
   var path = __require("path");
@@ -888,6 +1065,10 @@ x-tc-action:${action.toLowerCase()}
       const target2 = rec.recordset_id ? `id:${rec.recordset_id}` : `line:${rec.record_line || HUAWEI_DEFAULT_LINE}`;
       return `huaweicloud:${rec.domain}#${rec.record_name}#${rec.record_type}#${target2}`;
     }
+    if (rec.provider === "alidns") {
+      const target2 = rec.alidns_record_id ? `id:${rec.alidns_record_id}` : `line:${rec.record_line || ALIDNS_DEFAULT_LINE}`;
+      return `alidns:${rec.domain}#${rec.record_name}#${rec.record_type}#${target2}`;
+    }
     if (rec.provider !== "dnspod") return `${rec.record_name}#${rec.record_type}`;
     const target = rec.record_id ? `id:${rec.record_id}` : `line:${rec.record_line || "\u9ED8\u8BA4"}`;
     return `dnspod:${rec.domain}#${rec.record_name}#${rec.record_type}#${target}`;
@@ -909,6 +1090,41 @@ x-tc-action:${action.toLowerCase()}
     const secretKey = String(config.huawei_secret_key ?? "").trim();
     if (!accessKey || !secretKey) throw new Error("\u8BF7\u5728\u63D2\u4EF6\u914D\u7F6E\u4E2D\u586B\u5199\u534E\u4E3A\u4E91 AK \u548C SK");
     return { accessKey, secretKey };
+  }
+  function aliDNSCredentials(config) {
+    const accessKeyId = String(config.aliyun_access_key_id ?? "").trim();
+    const accessKeySecret = String(config.aliyun_access_key_secret ?? "").trim();
+    if (!accessKeyId || !accessKeySecret) throw new Error("\u8BF7\u5728\u63D2\u4EF6\u914D\u7F6E\u4E2D\u586B\u5199\u963F\u91CC\u4E91 AccessKey ID \u548C AccessKey Secret");
+    return { accessKeyId, accessKeySecret };
+  }
+  function normalizeAliDNSRecord(rec) {
+    const domain = normalizeDNSName(rec.domain);
+    const name = normalizeDNSName(rec.record_name);
+    if (!isDNSDomain(domain) || name !== domain && !name.endsWith("." + domain)) {
+      throw new Error("\u89E3\u6790\u57DF\u540D\u5FC5\u987B\u662F\u8BB0\u5F55\u540D\u79F0\u672C\u8EAB\u6216\u5176\u4E0A\u7EA7\u57DF\u540D");
+    }
+    const ttl = rec.ttl_seconds === void 0 ? ALIDNS_DEFAULT_TTL : rec.ttl_seconds;
+    if (!Number.isInteger(ttl) || ttl < 1 || ttl > ALIDNS_MAX_TTL) {
+      throw new Error(`\u963F\u91CC\u4E91 TTL \u5FC5\u987B\u4E3A 1 \u5230 ${ALIDNS_MAX_TTL} \u79D2\u7684\u6574\u6570`);
+    }
+    const recordId = rec.alidns_record_id === void 0 || rec.alidns_record_id === null ? void 0 : String(rec.alidns_record_id).trim() || void 0;
+    if (recordId !== void 0 && !/^\d{1,32}$/.test(recordId)) {
+      throw new Error("\u963F\u91CC\u4E91\u8BB0\u5F55 ID \u5FC5\u987B\u662F\u6570\u5B57\uFF0C\u6216\u7559\u7A7A");
+    }
+    const line = rec.record_line === void 0 || rec.record_line === "" ? ALIDNS_DEFAULT_LINE : rec.record_line;
+    if (typeof line !== "string" || !/^[A-Za-z0-9_.:-]{1,128}$/.test(line)) {
+      throw new Error("\u963F\u91CC\u4E91\u7EBF\u8DEF\u4EE3\u7801\u683C\u5F0F\u65E0\u6548\uFF0C\u8BF7\u9009\u62E9\u53EF\u7528\u7EBF\u8DEF");
+    }
+    return {
+      ...rec,
+      domain,
+      record_name: name,
+      record_line: line,
+      alidns_record_id: recordId,
+      weight: void 0,
+      ttl: void 0,
+      ttl_seconds: ttl
+    };
   }
   function normalizeHuaweiRecord(rec) {
     const domain = normalizeDNSName(rec.domain);
@@ -1110,7 +1326,7 @@ x-tc-action:${action.toLowerCase()}
       provider: rec.provider,
       record_line: rec.record_line,
       record_line_name: rec.record_line_name,
-      record_id: rec.record_id ?? rec.recordset_id,
+      record_id: rec.record_id ?? rec.recordset_id ?? rec.alidns_record_id,
       action,
       success,
       detail,
@@ -1138,6 +1354,7 @@ x-tc-action:${action.toLowerCase()}
       const previous = loadState()[key] || {};
       let createdId;
       let huaweiCreatedId;
+      let aliCreatedId;
       let action;
       let skipDetail;
       if (rec.provider === "dnspod") {
@@ -1181,6 +1398,26 @@ x-tc-action:${action.toLowerCase()}
         action = synced.action;
         huaweiCreatedId = synced.createdId;
         skipDetail = "\u534E\u4E3A\u4E91\u89E3\u6790\u8BB0\u5F55\u5DF2\u7B26\u5408\u914D\u7F6E";
+      } else if (rec.provider === "alidns") {
+        const dns = normalizeAliDNSRecord(rec);
+        const domain = dns.domain;
+        const synced = await syncAliDNSRecord(
+          aliDNSCredentials(config),
+          {
+            domain,
+            rr: dns.record_name === domain ? "@" : dns.record_name.slice(0, -(domain.length + 1)),
+            type: dns.record_type,
+            line: dns.record_line,
+            recordId: dns.alidns_record_id,
+            ttl: dns.ttl_seconds
+          },
+          target.ip,
+          ctx.claimedAliRecords,
+          Date.now() - previous.alidns_created_at < 3e4 ? previous.alidns_created_id : void 0
+        );
+        action = synced.action;
+        if (action === "create") aliCreatedId = synced.id;
+        skipDetail = "\u963F\u91CC\u4E91\u89E3\u6790\u8BB0\u5F55\u5DF2\u7B26\u5408\u914D\u7F6E";
       } else {
         const token = rec.api_token || config.api_token;
         if (!token) throw new Error("\u8BF7\u914D\u7F6E Cloudflare API Token");
@@ -1209,7 +1446,9 @@ x-tc-action:${action.toLowerCase()}
         dnspod_created_id: createdId ?? previous.dnspod_created_id,
         dnspod_created_at: createdId === void 0 ? previous.dnspod_created_at : Date.now(),
         huawei_created_id: huaweiCreatedId ?? previous.huawei_created_id,
-        huawei_created_at: huaweiCreatedId === void 0 ? previous.huawei_created_at : Date.now()
+        huawei_created_at: huaweiCreatedId === void 0 ? previous.huawei_created_at : Date.now(),
+        alidns_created_id: aliCreatedId ?? previous.alidns_created_id,
+        alidns_created_at: aliCreatedId === void 0 ? previous.alidns_created_at : Date.now()
       };
       saveState(state);
       if (action !== "skip" && config.notify) {
@@ -1294,7 +1533,7 @@ x-tc-action:${action.toLowerCase()}
         e
       );
     }
-    const ctx = { nodes, statuses, claimedDNSPodRecords: /* @__PURE__ */ new Set(), claimedHuaweiRecords: /* @__PURE__ */ new Set() };
+    const ctx = { nodes, statuses, claimedDNSPodRecords: /* @__PURE__ */ new Set(), claimedHuaweiRecords: /* @__PURE__ */ new Set(), claimedAliRecords: /* @__PURE__ */ new Set() };
     const results = [];
     for (const r of list) {
       try {
@@ -1440,6 +1679,23 @@ x-tc-action:${action.toLowerCase()}
           (0, import_plugin_sdk.jsonResponse)(res, { error: e instanceof Error ? e.message : String(e) }, 502);
         }
       });
+      import_plugin_sdk.server.route("GET", "/cf-ddns/alidns-lines", async (req, res) => {
+        if (!isAdmin(req)) {
+          (0, import_plugin_sdk.jsonResponse)(res, { error: "\u8BF7\u4EE5\u7BA1\u7406\u5458\u8EAB\u4EFD\u767B\u5F55" }, 401);
+          return;
+        }
+        const domain = normalizeDNSName(parseQuery(req).domain);
+        if (!isDNSDomain(domain)) {
+          (0, import_plugin_sdk.jsonResponse)(res, { error: "\u8BF7\u8F93\u5165\u5B8C\u6574\u7684\u963F\u91CC\u4E91\u89E3\u6790\u57DF\u540D" }, 400);
+          return;
+        }
+        try {
+          const config = await import_plugin_sdk.server.getConfig();
+          (0, import_plugin_sdk.jsonResponse)(res, { lines: await listAliDNSLines(aliDNSCredentials(config), domain) });
+        } catch (e) {
+          (0, import_plugin_sdk.jsonResponse)(res, { error: e instanceof Error ? e.message : String(e) }, 502);
+        }
+      });
       import_plugin_sdk.server.route("GET", "/cf-ddns/records", async (req, res) => {
         if (!isAdmin(req)) {
           res.statusCode = 401;
@@ -1478,7 +1734,7 @@ x-tc-action:${action.toLowerCase()}
           const name = String(r.record_name || "").trim();
           try {
             if (!name.includes(".")) throw new Error("\u8BB0\u5F55\u540D\u79F0\u5E94\u4E3A\u5B8C\u6574\u57DF\u540D\uFF08FQDN\uFF09");
-            if (r.provider && r.provider !== "cloudflare" && r.provider !== "dnspod" && r.provider !== "huaweicloud") {
+            if (r.provider && r.provider !== "cloudflare" && r.provider !== "dnspod" && r.provider !== "huaweicloud" && r.provider !== "alidns") {
               throw new Error("\u672A\u77E5\u7684 DNS \u63D0\u4F9B\u5546");
             }
             const rec = {
@@ -1489,7 +1745,7 @@ x-tc-action:${action.toLowerCase()}
               proxied: !!r.proxied,
               comment: r.comment ? String(r.comment) : void 0
             };
-            if (r.provider === "dnspod" || r.provider === "huaweicloud") {
+            if (r.provider === "dnspod" || r.provider === "huaweicloud" || r.provider === "alidns") {
               const managed = {
                 ...rec,
                 provider: r.provider,
@@ -1501,7 +1757,7 @@ x-tc-action:${action.toLowerCase()}
                 ttl: r.ttl,
                 ttl_seconds: r.ttl_seconds
               };
-              const dns = r.provider === "dnspod" ? normalizeDNSPodRecord({ ...managed, record_id: r.record_id }) : normalizeHuaweiRecord({ ...managed, recordset_id: r.recordset_id });
+              const dns = r.provider === "dnspod" ? normalizeDNSPodRecord({ ...managed, record_id: r.record_id }) : r.provider === "alidns" ? normalizeAliDNSRecord({ ...managed, alidns_record_id: r.alidns_record_id }) : normalizeHuaweiRecord({ ...managed, recordset_id: r.recordset_id });
               const key = recordKey(dns);
               if (managedKeys.has(key)) throw new Error("\u89E3\u6790\u8BB0\u5F55\u914D\u7F6E\u91CD\u590D");
               if (r.provider === "dnspod" && dns.ttl_seconds === void 0) {
@@ -1539,7 +1795,7 @@ x-tc-action:${action.toLowerCase()}
           cmp("record_type", "\u7C7B\u578B");
           if (b.provider === "dnspod") {
             if (configuredDNSPodTTL(a) !== configuredDNSPodTTL(b)) out.push("TTL");
-          } else if (b.provider === "huaweicloud") {
+          } else if (b.provider === "huaweicloud" || b.provider === "alidns") {
             cmp("ttl_seconds", "TTL");
           } else {
             cmp("ttl", "TTL");

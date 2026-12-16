@@ -205,7 +205,7 @@
       <header class="page-header">
         <div>
           <h2>Komari DDNS</h2>
-          <div class="sub">根据 Komari 节点上报的公网 IP 自动更新 Cloudflare、腾讯云 DNSPod 和华为云 DNS 解析记录</div>
+          <div class="sub">根据 Komari 节点上报的公网 IP 自动更新 Cloudflare、腾讯云 DNSPod、华为云 DNS 和阿里云 DNS 解析记录</div>
         </div>
         <div class="theme-picker">
           <label for="themePicker">外观</label>
@@ -238,6 +238,7 @@
               <option value="cloudflare">Cloudflare</option>
               <option value="dnspod">腾讯云 DNSPod（中国站）</option>
               <option value="huaweicloud">华为云 DNS（中国站）</option>
+              <option value="alidns">阿里云 DNS（中国站）</option>
             </select>
           </div>
           <div class="field hidden" data-smart-dns>
@@ -255,7 +256,7 @@
             <small id="lineStatus" role="status"></small>
             <button type="button" id="retryLines" class="secondary hidden">重试加载</button>
           </div>
-          <div class="field hidden" data-smart-dns>
+          <div class="field hidden" id="weightField" data-smart-dns>
             <label for="fWeight">权重</label>
             <input type="number" id="fWeight" min="0" max="100" step="1" placeholder="留空保留现有权重" />
             <small id="weightHelp"></small>
@@ -376,8 +377,11 @@
       var NODES_URL = "/cf-ddns/nodes";
       var STATUS_URL = "/cf-ddns/status";
       var SYNC_URL = "/cf-ddns/sync";
-      var LINE_URLS = { dnspod: "/cf-ddns/dnspod-lines", huaweicloud: "/cf-ddns/huaweicloud-lines" };
-      var PROVIDER_NAMES = { dnspod: "腾讯云 DNSPod", huaweicloud: "华为云 DNS", cloudflare: "Cloudflare" };
+      var LINE_URLS = { dnspod: "/cf-ddns/dnspod-lines", huaweicloud: "/cf-ddns/huaweicloud-lines", alidns: "/cf-ddns/alidns-lines" };
+      var PROVIDER_NAMES = { dnspod: "腾讯云 DNSPod", huaweicloud: "华为云 DNS", alidns: "阿里云 DNS", cloudflare: "Cloudflare" };
+      var ALIDNS_DEFAULT_LINE = "default";
+      var ALIDNS_DEFAULT_TTL = 600;
+      var ALIDNS_MAX_TTL = 86400;
       var HUAWEI_DEFAULT_LINE = "default_view";
       var HUAWEI_DEFAULT_TTL = 300;
       var HUAWEI_MAX_TTL = 2147483647;
@@ -396,6 +400,7 @@
       var huaweiLines = [];
       var huaweiLineSelection;
       var huaweiLineWarning = "";
+      // DNSPod and Alibaba Cloud share the line selector below.
       var dnsPodLines = [];
       var dnsPodLineSelection;
       var dnsPodSavedChoice;
@@ -435,6 +440,10 @@
         if(rec.provider === "huaweicloud"){
           var target = rec.recordset_id ? "id:" + rec.recordset_id : "line:" + (rec.record_line || HUAWEI_DEFAULT_LINE);
           return ["huaweicloud:" + rec.domain, rec.record_name, rec.record_type, target].join("#");
+        }
+        if(rec.provider === "alidns"){
+          var aliTarget = rec.alidns_record_id ? "id:" + rec.alidns_record_id : "line:" + (rec.record_line || ALIDNS_DEFAULT_LINE);
+          return ["alidns:" + rec.domain, rec.record_name, rec.record_type, aliTarget].join("#");
         }
         if(rec.provider !== "dnspod") return rec.record_name + "#" + rec.record_type;
         var target = rec.record_id ? "id:" + rec.record_id : "line:" + (rec.record_line || "默认");
@@ -480,19 +489,22 @@
           var tdType = el("td"); tdType.appendChild(el("span", "type", rec.record_type)); tr.appendChild(tdType);
           var tdSource = el("td"); tdSource.appendChild(sourceNodeText(rec.source_node)); tr.appendChild(tdSource);
           var isHuawei = rec.provider === "huaweicloud";
+          var isAli = rec.provider === "alidns";
           tr.appendChild(el("td", "", PROVIDER_NAMES[rec.provider] || "Cloudflare"));
           var tdOptions = el("td");
           if(rec.provider){
             var weight = rec.weight === undefined ? "权重未设置" : rec.weight === 0
               ? (isHuawei ? "备用（权重 0）" : "权重关闭") : "权重 " + rec.weight;
-            var recordId = rec.recordset_id || rec.record_id;
+            var recordId = rec.recordset_id || rec.alidns_record_id || rec.record_id;
             var id = recordId ? " · ID " + recordId : "";
-            tdOptions.textContent = (rec.record_line_name || rec.record_line || (isHuawei ? "全网默认" : "默认")) + " · " + weight + id;
+            tdOptions.textContent = (rec.record_line_name || rec.record_line || (isHuawei ? "全网默认" : "默认")) +
+              (isAli ? "" : " · " + weight) + id;
           } else {
             tdOptions.appendChild(proxiedTag(rec.proxied));
           }
           tr.appendChild(tdOptions);
-          var ttl = isHuawei ? (rec.ttl_seconds ?? HUAWEI_DEFAULT_TTL) : configuredDNSPodTTL(rec);
+          var ttl = isHuawei ? (rec.ttl_seconds ?? HUAWEI_DEFAULT_TTL)
+            : isAli ? (rec.ttl_seconds ?? ALIDNS_DEFAULT_TTL) : configuredDNSPodTTL(rec);
           var ttlLabel = rec.provider ? (ttl === undefined ? "沿用现有 TTL" : ttl + " 秒") : ttlText(rec.ttl || 1);
           tr.appendChild(el("td", "", ttlLabel));
           var tdContent = el("td"); tdContent.appendChild(el("span", st.last_ip ? "mono ip" : "empty-cell", st.last_ip || "—")); tr.appendChild(tdContent);
@@ -532,7 +544,7 @@
         document.getElementById("fDomain").value = rec.domain || "";
         document.getElementById("fWeight").value = rec.weight ?? "";
         updateProviderFields();
-        document.getElementById("fRecordId").value = rec.recordset_id ?? rec.record_id ?? "";
+        document.getElementById("fRecordId").value = rec.recordset_id ?? rec.alidns_record_id ?? rec.record_id ?? "";
         var ttlSelect = document.getElementById("fTtl");
         var customTtl = ttlSelect.querySelector("[data-custom]");
         if(customTtl) customTtl.remove();
@@ -568,11 +580,13 @@
         var provider = document.getElementById("fProvider").value;
         var smart = provider !== "cloudflare";
         var isHuawei = provider === "huaweicloud";
+        var isAli = provider === "alidns";
         document.getElementById("proxyField").classList.toggle("hidden", smart);
         document.getElementById("cloudflareTtlField").classList.toggle("hidden", smart);
         document.querySelectorAll("[data-smart-dns]").forEach(function(field){
           field.classList.toggle("hidden", !smart);
         });
+        document.getElementById("weightField").classList.toggle("hidden", !smart || isAli);
         document.getElementById("fLine").classList.toggle("hidden", isHuawei);
         document.getElementById("fHuaweiCategory").classList.toggle("hidden", !isHuawei);
         document.getElementById("lineLabel").htmlFor = isHuawei ? "fHuaweiCategory" : "fLine";
@@ -580,14 +594,18 @@
         document.getElementById("weightHelp").textContent = isHuawei
           ? "0 表示备用，1–1000 设置权重；留空时新记录默认 1，已有记录保留原值。"
           : "填写 0 关闭权重，1–100 设置权重。";
-        document.getElementById("fRecordId").type = isHuawei ? "text" : "number";
-        document.getElementById("recordIdLabel").textContent = isHuawei ? "华为云记录集 ID" : "DNSPod 记录 ID";
+        // Alibaba Cloud record IDs can exceed the safe integer range.
+        document.getElementById("fRecordId").type = isHuawei || isAli ? "text" : "number";
+        document.getElementById("recordIdLabel").textContent = isHuawei ? "华为云记录集 ID"
+          : isAli ? "阿里云记录 ID" : "DNSPod 记录 ID";
         document.getElementById("recordIdHelp").textContent = isHuawei
           ? "同名、同类型、同线路有多个记录集时填写。记录集必须属于所选线路。"
+          : isAli ? "同名、同类型、同线路有多条记录时填写。填写后可将该记录移到所选线路。"
           : "同名、同类型、同线路有多条记录时填写。";
-        document.getElementById("fFixedTtl").max = isHuawei ? HUAWEI_MAX_TTL : 604800;
+        document.getElementById("fFixedTtl").max = isHuawei ? HUAWEI_MAX_TTL : isAli ? ALIDNS_MAX_TTL : 604800;
         document.getElementById("fixedTtlHelp").textContent = isHuawei
           ? "输入整数秒数，新记录默认 300 秒。"
+          : isAli ? "最低值取决于版本，例如免费版 600 秒；最大 86400 秒。"
           : "最低值取决于套餐，例如免费版 600 秒、专业版 60 秒。";
       }
 
@@ -595,6 +613,8 @@
         var sameProvider = previous && previous.provider === provider;
         var seconds = provider === "huaweicloud"
           ? (sameProvider ? previous.ttl_seconds ?? HUAWEI_DEFAULT_TTL : HUAWEI_DEFAULT_TTL)
+          : provider === "alidns"
+          ? (sameProvider ? previous.ttl_seconds ?? ALIDNS_DEFAULT_TTL : ALIDNS_DEFAULT_TTL)
           : (sameProvider ? configuredDNSPodTTL(previous) : DNSPOD_DEFAULT_TTL);
         var input = document.getElementById("fFixedTtl");
         input.value = seconds ?? "";
@@ -727,13 +747,13 @@
         });
       }
 
-      function renderDNSPodLines(lines, savedLine){
+      function renderDNSPodLines(lines, savedLine, defaultLine){
         dnsPodLines = lines;
         dnsPodSavedLine = savedLine;
         dnsPodSavedChoice = savedLine ? lines.find(function(line){
           return line.id === savedLine || line.value === savedLine;
         }) || lines.find(function(line){ return line.name === savedLine; }) : undefined;
-        var selected = savedLine ? dnsPodSavedChoice : lines.find(function(line){ return line.value === "默认"; });
+        var selected = savedLine ? dnsPodSavedChoice : lines.find(function(line){ return line.value === (defaultLine || "默认"); });
         renderDNSPodLevels(selected ? selected.path : []);
         return selected;
       }
@@ -776,8 +796,9 @@
           var previous = records[editingIndex];
           var sameDomain = previous && previous.provider === provider && dnsName(previous.domain || "") === domain;
           var isHuawei = provider === "huaweicloud";
-          var savedLine = sameDomain ? previous.record_line || (isHuawei ? HUAWEI_DEFAULT_LINE : "默认") : "";
-          var selected = isHuawei ? renderHuaweiLines(data, savedLine) : renderDNSPodLines(data.lines, savedLine);
+          var defaultLine = isHuawei ? HUAWEI_DEFAULT_LINE : provider === "alidns" ? ALIDNS_DEFAULT_LINE : "默认";
+          var savedLine = sameDomain ? previous.record_line || defaultLine : "";
+          var selected = isHuawei ? renderHuaweiLines(data, savedLine) : renderDNSPodLines(data.lines, savedLine, defaultLine);
           if(savedLine && !selected){
             showLineStatus("原线路（" + (previous.record_line_name || savedLine) + "）当前不可用，请重新选择。", true);
           } else {
@@ -810,6 +831,9 @@
           }
           if(rec.recordset_id !== undefined && !/^[A-Za-z0-9_-]{1,128}$/.test(rec.recordset_id)){
             return "华为云记录集 ID 格式无效";
+          }
+          if(rec.alidns_record_id !== undefined && !/^\d{1,32}$/.test(rec.alidns_record_id)){
+            return "阿里云记录 ID 必须是数字，或留空";
           }
           if(rec.record_id !== undefined && (!Number.isSafeInteger(rec.record_id) || rec.record_id < 1)){
             return "DNSPod 记录 ID 必须是正整数，或留空";
@@ -844,7 +868,7 @@
         updateProviderFields();
         var previous = records[editingIndex];
         document.getElementById("fRecordId").value = previous?.provider === this.value
-          ? previous.recordset_id ?? previous.record_id ?? "" : "";
+          ? previous.recordset_id ?? previous.alidns_record_id ?? previous.record_id ?? "" : "";
         document.getElementById("fWeight").value = previous?.provider === this.value ? previous.weight ?? "" : "";
         setFixedTtl(this.value, previous);
         scheduleLineLookup(0);
@@ -873,6 +897,7 @@
           rec.domain = dnsName(document.getElementById("fDomain").value);
           rec.record_name = dnsName(rec.record_name);
           var isHuawei = provider === "huaweicloud";
+          var isAli = provider === "alidns";
           var selection = isHuawei ? huaweiLineSelection : dnsPodLineSelection;
           if(!selection || rec.domain !== lineLookupDomain || provider !== lineLookupProvider){
             msg("请填写解析域名并选择可用线路", "err");
@@ -880,6 +905,8 @@
           }
           if(isHuawei){
             rec.record_line = selection.path.at(-1).id;
+          } else if(isAli){
+            rec.record_line = selection.value;
           } else {
             // Preserve the stored line name or ID when an existing record keeps its selection.
             var value = selection === dnsPodSavedChoice ? dnsPodSavedLine : selection.value;
@@ -893,11 +920,12 @@
             msg("请填写有效的权重和记录 ID", "err");
             return;
           }
-          if(weight.value !== "") rec.weight = Number(weight.value);
+          if(weight.value !== "" && !isAli) rec.weight = Number(weight.value);
           if(isHuawei) rec.recordset_id = recordId.value.trim() || undefined;
+          else if(isAli) rec.alidns_record_id = recordId.value.trim() || undefined;
           else if(recordId.value !== "") rec.record_id = Number(recordId.value);
           var ttl = document.getElementById("fFixedTtl");
-          var keepExistingTtl = !isHuawei && existing && existing.provider === "dnspod" &&
+          var keepExistingTtl = provider === "dnspod" && existing && existing.provider === "dnspod" &&
             configuredDNSPodTTL(existing) === undefined && recordKey(existing) === recordKey(rec);
           if(!ttl.checkValidity() || (ttl.value === "" && !keepExistingTtl)){
             msg("请输入 1 到 " + ttl.max + " 秒的整数 TTL", "err");

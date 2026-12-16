@@ -6,11 +6,11 @@
   },
   "short": "cf-ddns",
   "description": {
-    "zh_CN": "根据 Komari 节点上报的公网 IP，自动更新 Cloudflare、腾讯云 DNSPod 和华为云 DNS 解析记录。",
-    "en": "Update Cloudflare, Tencent Cloud DNSPod and Huawei Cloud DNS records from the public IP reported by a Komari node."
+    "zh_CN": "根据 Komari 节点上报的公网 IP，自动更新 Cloudflare、腾讯云 DNSPod、华为云 DNS 和阿里云 DNS 解析记录。",
+    "en": "Update Cloudflare, Tencent Cloud DNSPod, Huawei Cloud DNS and Alibaba Cloud DNS records from the public IP reported by a Komari node."
   },
   "author": "穿云箭",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "komari": ">=1.4.0",
   "entry": "script.js",
   "permissions": {
@@ -51,6 +51,20 @@
         "key": "huawei_secret_key",
         "name": { "zh_CN": "华为云 Secret Key (SK)", "en": "Huawei Cloud Secret Key (SK)" },
         "type": "string"
+      },
+      {
+        "key": "aliyun_access_key_id",
+        "name": { "zh_CN": "阿里云 AccessKey ID", "en": "Alibaba Cloud AccessKey ID" },
+        "type": "string"
+      },
+      {
+        "key": "aliyun_access_key_secret",
+        "name": { "zh_CN": "阿里云 AccessKey Secret", "en": "Alibaba Cloud AccessKey Secret" },
+        "type": "string",
+        "help": {
+          "zh_CN": "阿里云 DNS 记录使用的 RAM 用户密钥，需具备云解析的查询、添加和修改记录权限。",
+          "en": "RAM user key for Alibaba Cloud DNS records. Requires permission to describe, add and update DNS records."
+        }
       },
       {
         "key": "interval",
